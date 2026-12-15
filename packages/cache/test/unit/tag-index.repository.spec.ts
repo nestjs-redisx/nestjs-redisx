@@ -243,11 +243,12 @@ describe('TagIndexRepository', () => {
       // Then
       expect(result).toBe(3);
       expect(mockDriver.smembers).toHaveBeenCalledWith('cache:_tag:users');
-      expect(mockDriver.del).toHaveBeenCalledTimes(4); // 3 cache keys + 1 tag set
+      expect(mockDriver.del).toHaveBeenCalledTimes(3);
       expect(mockDriver.del).toHaveBeenCalledWith('user:1');
       expect(mockDriver.del).toHaveBeenCalledWith('user:2');
       expect(mockDriver.del).toHaveBeenCalledWith('user:3');
-      expect(mockDriver.del).toHaveBeenCalledWith('cache:_tag:users');
+      expect(mockDriver.srem).toHaveBeenCalledWith('cache:_tag:users', 'user:1', 'user:2', 'user:3');
+      expect(mockDriver.del).not.toHaveBeenCalledWith('cache:_tag:users');
     });
 
     it('should return 0 when tag has no keys', async () => {
@@ -260,7 +261,8 @@ describe('TagIndexRepository', () => {
 
       // Then
       expect(result).toBe(0);
-      expect(mockDriver.del).toHaveBeenCalledWith('cache:_tag:users');
+      expect(mockDriver.del).not.toHaveBeenCalled();
+      expect(mockDriver.srem).not.toHaveBeenCalled();
     });
 
     it('should handle large batch of keys', async () => {
@@ -275,23 +277,89 @@ describe('TagIndexRepository', () => {
 
       // Then
       expect(result).toBe(250);
-      // 250 cache keys + 1 tag set = 251 del calls
-      expect(mockDriver.del).toHaveBeenCalledTimes(251);
+      expect(mockDriver.del).toHaveBeenCalledTimes(250);
+      // One SREM per batch of 100
+      expect(mockDriver.srem).toHaveBeenCalledTimes(3);
+      expect(mockDriver.srem.mock.calls.map((call) => call.length - 1)).toEqual([100, 100, 50]);
     });
 
-    it('should delete tag set after deleting keys', async () => {
+    it('should unindex a key before deleting it', async () => {
       // Given
       const tag = 'users';
-      const keys = ['user:1'];
-      mockDriver.smembers.mockResolvedValue(keys);
+      mockDriver.smembers.mockResolvedValue(['user:1']);
 
       // When
       await repository.invalidateTag(tag);
 
       // Then
-      const delCalls = mockDriver.del.mock.calls;
-      const lastCall = delCalls[delCalls.length - 1];
-      expect(lastCall[0]).toBe('cache:_tag:users');
+      expect(mockDriver.srem.mock.invocationCallOrder[0]).toBeLessThan(mockDriver.del.mock.invocationCallOrder[0]!);
+    });
+
+    describe('with a set() running concurrently', () => {
+      let values: Set<string>;
+      let index: Set<string>;
+
+      // An in-memory Redis for one tag: set() writes the value, then adds the key to the tag set
+      const concurrentSet = async (key: string) => {
+        values.add(key);
+        index.add(key);
+      };
+
+      beforeEach(() => {
+        values = new Set();
+        index = new Set();
+        mockDriver.smembers.mockImplementation(async () => [...index]);
+        mockDriver.srem.mockImplementation(async (_tagKey, ...members) => {
+          members.forEach((member) => index.delete(member));
+          return members.length;
+        });
+        mockDriver.del.mockImplementation(async (...keys) => {
+          const existing = keys.filter((key) => values.delete(key));
+          return existing.length;
+        });
+      });
+
+      const expectNoValueWithoutTag = () => {
+        for (const key of values) {
+          expect(index.has(key)).toBe(true);
+        }
+      };
+
+      it.each([
+        ['a new key', 'user:2'],
+        ['the same key', 'user:1'],
+      ])('keeps %s written between SMEMBERS and the cleanup reachable', async (_case, key) => {
+        // Given
+        await concurrentSet('user:1');
+        const smembers = mockDriver.smembers.getMockImplementation()!;
+        mockDriver.smembers.mockImplementationOnce(async (tagKey) => {
+          const members = await smembers(tagKey);
+          await concurrentSet(key);
+          return members;
+        });
+
+        // When
+        await repository.invalidateTag('users');
+
+        // Then
+        expectNoValueWithoutTag();
+      });
+
+      it('keeps a key written between the unindex and the delete without a dangling value', async () => {
+        // Given
+        await concurrentSet('user:1');
+        mockDriver.srem.mockImplementationOnce(async (_tagKey, ...members) => {
+          members.forEach((member) => index.delete(member));
+          await concurrentSet('user:1');
+          return members.length;
+        });
+
+        // When
+        await repository.invalidateTag('users');
+
+        // Then
+        expectNoValueWithoutTag();
+      });
     });
 
     it('should throw TagInvalidationError on Redis failure', async () => {

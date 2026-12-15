@@ -101,8 +101,7 @@ export class TagIndexRepository implements ITagIndex {
       const cacheKeys = await this.driver.smembers(tagKey);
 
       if (cacheKeys.length === 0) {
-        // Delete empty tag set
-        await this.driver.del(tagKey);
+        // Redis keeps no empty set; a DEL here could only drop a key added since SMEMBERS
         return 0;
       }
 
@@ -115,14 +114,16 @@ export class TagIndexRepository implements ITagIndex {
       for (let i = 0; i < cacheKeys.length; i += batchSize) {
         const batch = cacheKeys.slice(i, i + batchSize);
 
+        // Unindex only the members read above, before deleting them: set() writes the value, then SADDs the key,
+        // so a value written meanwhile is either deleted below or indexed again. Never a value without its tag.
+        // Redis deletes the set with its last member.
+        await this.driver.srem(tagKey, ...batch);
+
         // Delete each key individually (cluster-safe)
         const results = await Promise.all(batch.map((key) => this.driver.del(key)));
 
         deletedCount += results.reduce((sum, result) => sum + result, 0);
       }
-
-      // Delete the tag set itself
-      await this.driver.del(tagKey);
 
       return deletedCount;
     } catch (error) {

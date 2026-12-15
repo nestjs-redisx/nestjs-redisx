@@ -10,12 +10,12 @@
  */
 
 import { Test, TestingModule } from '@nestjs/testing';
-import { RedisModule } from '@nestjs-redisx/core';
+import { RedisModule, type IRedisDriver } from '@nestjs-redisx/core';
 import Redis from 'ioredis';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 
 import { CachePlugin } from '../../src/cache.plugin';
-import { CACHE_SERVICE, TAG_INDEX } from '../../src/shared/constants';
+import { CACHE_REDIS_DRIVER, CACHE_SERVICE, TAG_INDEX } from '../../src/shared/constants';
 import { TagInvalidationError } from '../../src/shared/errors';
 import type { ICacheService } from '../../src/cache/application/ports/cache-service.port';
 import type { ITagIndex } from '../../src/tags/application/ports/tag-index.port';
@@ -39,6 +39,7 @@ describeIntegration('CachePlugin - tag invalidation', () => {
   let module: TestingModule;
   let cache: ICacheService;
   let tagIndex: ITagIndex;
+  let driver: IRedisDriver;
 
   beforeAll(async () => {
     await flushRedis();
@@ -55,6 +56,7 @@ describeIntegration('CachePlugin - tag invalidation', () => {
     await module.init();
     cache = module.get<ICacheService>(CACHE_SERVICE);
     tagIndex = module.get<ITagIndex>(TAG_INDEX);
+    driver = module.get<IRedisDriver>(CACHE_REDIS_DRIVER);
   });
 
   beforeEach(async () => {
@@ -107,5 +109,49 @@ describeIntegration('CachePlugin - tag invalidation', () => {
 
     // When/Then - the specific type reaches the caller (not a generic CacheError)
     await expect(cache.invalidateTag('users')).rejects.toBeInstanceOf(TagInvalidationError);
+  });
+  describe('with a set() landing in the middle of the invalidation', () => {
+    // Runs `write` once inside invalidateTag: before its first cleanup command (SREM or DEL), or right after it
+    // deleted the first cache entry. Both points sit after the tag index was read.
+    const interleave = (point: 'before cleanup' | 'after first delete', write: () => Promise<void>): (() => boolean) => {
+      let done = false;
+      for (const command of ['srem', 'del'] as const) {
+        const original = driver[command].bind(driver) as (...args: string[]) => Promise<unknown>;
+        vi.spyOn(driver, command).mockImplementation((async (...args: string[]) => {
+          const isCacheEntryDelete = command === 'del' && !args[0]!.includes('_tag:');
+          if (!done && point === 'before cleanup') {
+            done = true;
+            await write();
+          }
+          const result = await original(...args);
+          if (!done && point === 'after first delete' && isCacheEntryDelete) {
+            done = true;
+            await write();
+          }
+          return result;
+        }) as never);
+      }
+      return () => done;
+    };
+
+    it.each([
+      ['a new key', 'before cleanup', 'user:2'],
+      ['a new key', 'after first delete', 'user:2'],
+      ['the same key', 'before cleanup', 'user:1'],
+      ['the same key', 'after first delete', 'user:1'],
+    ] as const)('leaves %s written %s reachable by the next invalidation', async (_case, point, key) => {
+      // Given
+      await cache.set('user:1', 'V1', { tags: ['users'] });
+      const interleaved = interleave(point, () => cache.set(key, 'V2', { tags: ['users'] }));
+
+      // When
+      await cache.invalidateTags(['users']);
+      vi.restoreAllMocks();
+      expect(interleaved()).toBe(true);
+      await cache.invalidateTags(['users']);
+
+      // Then
+      expect(await cache.get(key)).toBeNull();
+    });
   });
 });
