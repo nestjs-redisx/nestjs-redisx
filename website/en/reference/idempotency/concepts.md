@@ -72,7 +72,7 @@ graph LR
     subgraph "Request"
         M[Method: POST]
         P[Path: /payments]
-        B[Body: {amount: 100}]
+        B["Body: {amount: 100}"]
     end
 
     M --> H[SHA256]
