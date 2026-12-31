@@ -16,7 +16,7 @@ graph TB
     subgraph "Request Components"
         M[Method: POST]
         P[Path: /payments]
-        B[Body: {amount:100}]
+        B["Body: {amount:100}"]
     end
 
     M --> H[Hash Function<br/>SHA-256]

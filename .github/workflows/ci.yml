@@ -40,6 +40,17 @@ jobs:
       - name: Release guard (CHANGELOG entry, lockstep versions, site nav)
         run: npm run check:changelog
 
+  mermaid:
+    name: Mermaid diagrams
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Check Mermaid diagrams parse
+        uses: jasonworden/mermaid-lint-action@ffa53876a81c77e956ebc74e7062bae3bf782faa # v1.10.0
+
   test:
     name: Test (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
